@@ -48,6 +48,20 @@ from dotenv import load_dotenv
 
 load_dotenv()  # 启动时自动加载 .env 文件中的环境变量
 
+# --- 给 Render 免费 Web Service 用的防关机心跳端口 ---
+def start_dummy_web_server():
+    port = int(os.environ.get("PORT", 8080))
+    class SimpleHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"Bot is running!")
+    server = HTTPServer(("0.0.0.0", port), SimpleHandler)
+    server.serve_forever()
+
+threading.Thread(target=start_dummy_web_server, daemon=True).start()
+# ----------------------------------------------------
+
 # ──────────────────────────────────────────────
 # 日志配置
 # ──────────────────────────────────────────────
