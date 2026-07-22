@@ -512,6 +512,11 @@ class GridBot:
                     exchange.price_to_precision(self.symbol, price),
                 )
 
+            # 启动阶段收到退出信号则中止铺单
+            if self.exit_ctl.should_stop:
+                logger.info("铺单阶段收到退出信号，停止继续挂单。")
+                break
+
         logger.info("初始化完成，活跃订单 %d 个。", len(self.active_orders))
 
     def _calc_grid_prices(self):
