@@ -103,20 +103,20 @@ def _decrypt(data: bytes, key: bytes) -> bytes:
 # ──────────────────────────────────────────────
 class GracefulExit:
     def __init__(self):
-        self._stop = False
+        self._stop_event = threading.Event()
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
 
     def _on_signal(self, signum, _frame):
         logger.info("收到退出信号 (%s)，准备优雅停止…", signum)
-        self._stop = True
+        self._stop_event.set()
 
     def stop(self):
-        self._stop = True
+        self._stop_event.set()
 
     @property
     def should_stop(self):
-        return self._stop
+        return self._stop_event.is_set()
 
 # ──────────────────────────────────────────────
 # API 异常分类与调用封装
@@ -433,12 +433,25 @@ class GridBot:
         if self.exit_ctl.should_stop:
             return
 
+        heartbeat_interval = 60
+        last_heartbeat = time.time()
+
         while not self.exit_ctl.should_stop:
             try:
                 self._check_orders(exchange)
             except Exception as e:
                 logger.error("监控循环异常: %s", e)
-            time.sleep(3)
+
+            now = time.time()
+            if now - last_heartbeat >= heartbeat_interval:
+                logger.info(
+                    "[心跳] 运行中 | 活跃订单 %d 个",
+                    len(self.active_orders),
+                )
+                last_heartbeat = now
+
+            # Use Event.wait so SIGTERM is handled promptly without busy-looping
+            self.exit_ctl._stop_event.wait(timeout=3)
 
     def _check_orders(self, exchange):
         snapshot = list(self.active_orders.items())
@@ -706,12 +719,13 @@ if __name__ == "__main__":
     bot_thread.start()
 
     try:
-        bot_thread.join()
+        # Event.wait() keeps the main thread responsive to SIGTERM
+        bot.exit_ctl._stop_event.wait()
     except KeyboardInterrupt:
         logger.info("收到键盘中断，正在停止…")
         bot.stop()
-        bot_thread.join(timeout=30)
 
+    bot_thread.join(timeout=30)
     if _http_server:
         _http_server.shutdown()
     logger.info("进程已安全退出。")
