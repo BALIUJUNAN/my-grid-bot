@@ -1,0 +1,16 @@
+# 环境变量（含 API 密钥）
+.env
+.env.*
+
+# 日志文件
+*.log
+
+# 状态文件（含账户持仓信息）
+grid_bot_state.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
