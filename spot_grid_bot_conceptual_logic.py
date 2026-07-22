@@ -308,8 +308,20 @@ class GridBot:
                 exchange.price_to_precision(self.symbol, self.sell_order_usdt),
             )
 
+        # 进入监控前检查：启动阶段收到退出信号则不进入，也不撤销订单
+        # （订单留在 OKX 上，下次重启由 reconcile 接管）
+        if self.exit_ctl.should_stop:
+            logger.info("启动阶段收到退出信号，跳过监控，不撤销订单。")
+            self._save_state()
+            logger.info("机器人已正常停止。")
+            return
+
         self._monitor(exchange)
-        self._cancel_all_orders(exchange)
+
+        # 仅在实际运行监控后收到退出信号时才撤销订单
+        if self.exit_ctl.should_stop:
+            self._cancel_all_orders(exchange)
+
         self._save_state()
         logger.info("机器人已正常停止。")
 
