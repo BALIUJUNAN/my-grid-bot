@@ -355,6 +355,12 @@ class GridBot:
             "secret": secret,
             "password": password,
             "enableRateLimit": True,
+            "urls": {
+                "api": {
+                    "public": "https://aws.okx.com",
+                    "private": "https://aws.okx.com",
+                }
+            },
             "options": {"defaultType": "spot", "demo": testnet},
         }
         if proxy:
