@@ -350,6 +350,14 @@ class GridBot:
         if not self.active_orders:
             return
 
+        # 最终安全网：退出信号已触发时，不撤销 reconcile 恢复的订单
+        if self.exit_ctl.should_stop and not self._fresh_orders_only:
+            logger.info(
+                "退出信号已触发，检测到 %d 个从 OKX 恢复的订单，不撤销。",
+                len(self.active_orders),
+            )
+            return
+
         if not self._fresh_orders_only:
             # 有从 OKX 恢复的旧订单，不清退，留给下次 reconcile 继续追踪
             logger.info(
@@ -643,6 +651,10 @@ class GridBot:
     def _monitor(self, exchange):
         """核心监控循环：检查订单状态 → 成交则反向挂单"""
         logger.info("进入监控循环…")
+
+        # 入口再检查一次，防止信号在 guard 和 _monitor 调用之间到达
+        if self.exit_ctl.should_stop:
+            return
 
         while not self.exit_ctl.should_stop:
             try:
