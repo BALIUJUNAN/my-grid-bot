@@ -166,6 +166,11 @@ _FATAL_ERRORS = (
     ccxt.InsufficientFunds,  # 余额不足属于逻辑错误，不应无限重试
 )
 
+# 不可重试但无害的错误（如订单已被成交/撤销，无需重试）
+_NONRETRY_ERRORS = (
+    ccxt.OrderNotFound,
+)
+
 
 class _BalanceCache:
     """
@@ -224,9 +229,12 @@ def api_call(exchange, method, *args, max_retries=3, **kwargs):
             )
             if attempt < max_retries:
                 time.sleep(2**attempt)
+        except _NONRETRY_ERRORS as e:
+            logger.info("订单已不存在 (%s): %s", method, e)
+            return None, e
         except Exception as e:
             last_err = e
-            logger.error("未知错误 (%s.%s): %s", method, e, exc_info=True)
+            logger.error("未知错误 (%s.%s): %s", method, type(e).__name__, e, exc_info=True)
             if attempt < max_retries:
                 time.sleep(2**attempt)
 
