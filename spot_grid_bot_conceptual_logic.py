@@ -280,13 +280,22 @@ class GridBot:
         """启动机器人（主入口）"""
         # 恢复上次持久化的状态
         self._load_state()
+        if self.exit_ctl.should_stop:
+            self._save_state()
+            return
 
         exchange = self._init_exchange()
         self._load_market_info(exchange)
+        if self.exit_ctl.should_stop:
+            self._save_state()
+            return
 
         # 从 OKX 拉取在线订单并和本地状态对齐
         # 解决 Render 等云环境磁盘临时、重启后状态丢失导致的重复挂单问题
         self._reconcile_with_exchange(exchange)
+        if self.exit_ctl.should_stop:
+            self._save_state()
+            return
 
         # 如果已有活跃订单，跳过初始化铺单，直接进入监控
         if self.active_orders:
@@ -297,9 +306,17 @@ class GridBot:
         else:
             # 先获取当前价格，再计算资金分配
             current_price = self._fetch_current_price(exchange)
+            if self.exit_ctl.should_stop:
+                self._save_state()
+                return
             self._calc_capital_split(current_price)
-
+            if self.exit_ctl.should_stop:
+                self._save_state()
+                return
             self._init_grids(exchange, current_price)
+            if self.exit_ctl.should_stop:
+                self._save_state()
+                return
 
             logger.info(
                 "网格已就绪: 下 %d 买单 / 上 %d 卖单, "
