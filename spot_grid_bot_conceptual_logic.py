@@ -409,6 +409,9 @@ class GridBot:
 
         logger.info("发现 %d 个未成交订单，正在撤销…", len(orders))
         for order in orders:
+            if self.exit_ctl.should_stop:
+                logger.info("清理阶段收到退出信号，停止继续撤销。")
+                return
             _, err = api_call(exchange, "cancel_order", order["id"], self.symbol)
             if err:
                 logger.warning("撤销订单 %s 失败: %s", order["id"], err)
