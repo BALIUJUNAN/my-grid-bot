@@ -43,6 +43,8 @@ import sys
 import os
 import json
 import logging
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -272,21 +274,32 @@ class GridBot:
         exchange = self._init_exchange()
         self._load_market_info(exchange)
 
-        # 先获取当前价格，再计算资金分配
-        current_price = self._fetch_current_price(exchange)
-        self._calc_capital_split(current_price)
+        # 从 OKX 拉取在线订单并和本地状态对齐
+        # 解决 Render 等云环境磁盘临时、重启后状态丢失导致的重复挂单问题
+        self._reconcile_with_exchange(exchange)
 
-        self._init_grids(exchange, current_price)
+        # 如果已有活跃订单，跳过初始化铺单，直接进入监控
+        if self.active_orders:
+            logger.info(
+                "检测到 %d 个已有在线订单，跳过网格初始化，直接进入监控。",
+                len(self.active_orders),
+            )
+        else:
+            # 先获取当前价格，再计算资金分配
+            current_price = self._fetch_current_price(exchange)
+            self._calc_capital_split(current_price)
 
-        logger.info(
-            "网格已就绪: 下 %d 买单 / 上 %d 卖单, "
-            "间距 %s, 每笔买单 %s USDT, 每笔卖单 %s USDT",
-            self.n_buy_grids,
-            self.n_sell_grids,
-            exchange.price_to_precision(self.symbol, self.price_gap),
-            exchange.price_to_precision(self.symbol, self.buy_order_usdt),
-            exchange.price_to_precision(self.symbol, self.sell_order_usdt),
-        )
+            self._init_grids(exchange, current_price)
+
+            logger.info(
+                "网格已就绪: 下 %d 买单 / 上 %d 卖单, "
+                "间距 %s, 每笔买单 %s USDT, 每笔卖单 %s USDT",
+                self.n_buy_grids,
+                self.n_sell_grids,
+                exchange.price_to_precision(self.symbol, self.price_gap),
+                exchange.price_to_precision(self.symbol, self.buy_order_usdt),
+                exchange.price_to_precision(self.symbol, self.sell_order_usdt),
+            )
 
         self._monitor(exchange)
         self._cancel_all_orders(exchange)
@@ -336,16 +349,24 @@ class GridBot:
         else:
             logger.info("使用 OKX 实盘 — 请确认风险！")
 
-        exchange = ccxt.okx(
-            {
-                "apiKey": api_key,
-                "secret": secret,
-                "password": password,
-                "enableRateLimit": True,
-                "proxies": {"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"},
-                "options": {"defaultType": "spot", "demo": testnet},
+        proxy = os.environ.get("HTTP_PROXY", "")
+        exchange_config = {
+            "apiKey": api_key,
+            "secret": secret,
+            "password": password,
+            "enableRateLimit": True,
+            "options": {"defaultType": "spot", "demo": testnet},
+        }
+        if proxy:
+            exchange_config["proxies"] = {
+                "http": proxy,
+                "https": proxy,
             }
-        )
+            logger.info("使用代理: %s", proxy)
+        else:
+            logger.info("未配置代理，直接连接")
+
+        exchange = ccxt.okx(exchange_config)
         if testnet:
             exchange.set_sandbox_mode(True)  # 添加 x-simulated-trading: 1 header，切换到模拟盘
 
@@ -830,6 +851,66 @@ class GridBot:
         except Exception as e:
             logger.warning("读取历史状态失败: %s (将全新启动)", e)
 
+    def _reconcile_with_exchange(self, exchange):
+        """
+        从 OKX 拉取所有未成交订单，和本地 active_orders 对齐。
+
+        解决云环境（Render 等）磁盘临时、重启后状态文件丢失的问题：
+          - OKX 上还有的订单 → 加入本地追踪，不再重复挂单
+          - 本地有但 OKX 上已不存在的 → 清理（已被成交/撤销/超时）
+        """
+        logger.info("正在从 OKX 拉取未成交订单以对齐状态…")
+        all_orders, err = api_call(exchange, "fetch_open_orders", self.symbol, limit=100)
+        if err:
+            logger.warning("拉取在线订单失败: %s（将按本地状态继续）", err)
+            return
+
+        if not all_orders:
+            logger.info("OKX 上无未成交订单。")
+            return
+
+        okx_order_ids = {o["id"]: o for o in all_orders}
+        local_ids = {v["order_id"] for v in self.active_orders.values()}
+
+        # 本地有但 OKX 上已不存在的 → 清理
+        to_remove = []
+        for price, info in list(self.active_orders.items()):
+            if info["order_id"] not in okx_order_ids:
+                logger.info(
+                    "订单 %s (%s @ %s) 在 OKX 上已不存在，从追踪中移除。",
+                    info["order_id"], info["type"],
+                    exchange.price_to_precision(self.symbol, price),
+                )
+                to_remove.append(price)
+        for p in to_remove:
+            del self.active_orders[p]
+
+        # OKX 上有但本地没有的 → 加入追踪
+        added = 0
+        for order in all_orders:
+            if order["id"] not in local_ids:
+                price = float(order["price"])
+                order_type = "buy" if order["side"] == "buy" else "sell"
+                amount = float(order.get("amount", 0))
+                self.active_orders[price] = {
+                    "type": order_type,
+                    "order_id": order["id"],
+                    "amount": amount,
+                    "created_at": order.get("timestamp", time.time()) / 1000,
+                }
+                added += 1
+                logger.info(
+                    "恢复追踪: %s 订单 @ %s, 数量 %s",
+                    order_type,
+                    exchange.price_to_precision(self.symbol, price),
+                    exchange.amount_to_precision(self.symbol, amount),
+                )
+
+        logger.info(
+            "订单对齐完成: 本地 %d, OKX 上 %d, 新增追踪 %d, 清理 %d。",
+            len(self.active_orders), len(okx_order_ids), added, len(to_remove),
+        )
+
 
 # ──────────────────────────────────────────────
 # 入口
@@ -843,10 +924,13 @@ if __name__ == "__main__":
     print("可选: 设置 GRID_BOT_STATE_KEY 环境变量可加密状态文件（XOR 加密）。")
     print("      设置 OKX_TESTNET=1 使用模拟盘。")
     print()
-    confirm = input("确认理解风险并继续? (yes/no): ").strip().lower()
-    if confirm != "yes":
-        print("已取消。")
-        sys.exit(0)
+    # 云端环境（如 Render）无交互终端，跳过手动确认
+    skip_confirm = os.environ.get("SKIP_CONFIRM", "0") == "1"
+    if not skip_confirm:
+        confirm = input("确认理解风险并继续? (yes/no): ").strip().lower()
+        if confirm != "yes":
+            print("已取消。")
+            sys.exit(0)
 
     bot = GridBot()
     bot.start()
