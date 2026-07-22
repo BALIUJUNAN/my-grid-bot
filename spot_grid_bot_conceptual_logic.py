@@ -51,7 +51,10 @@ from dotenv import load_dotenv
 load_dotenv()  # 启动时自动加载 .env 文件中的环境变量
 
 # --- 给 Render 免费 Web Service 用的防关机心跳端口 ---
+_http_server = None  # 模块级引用，供主线程 shutdown 使用
+
 def start_dummy_web_server():
+    global _http_server
     port = int(os.environ.get("PORT", 8080))
     class SimpleHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -62,8 +65,8 @@ def start_dummy_web_server():
         def do_HEAD(self):
             self.send_response(200)
             self.end_headers()
-    server = HTTPServer(("0.0.0.0", port), SimpleHandler)
-    server.serve_forever()
+    _http_server = HTTPServer(("0.0.0.0", port), SimpleHandler)
+    _http_server.serve_forever()
 
 threading.Thread(target=start_dummy_web_server, daemon=True).start()
 # ----------------------------------------------------
@@ -387,8 +390,7 @@ class GridBot:
         logger.info("加载市场信息 %s…", self.symbol)
         markets, err = api_call(exchange, "load_markets")
         if err:
-            logger.error("无法加载市场信息: %s", err)
-            sys.exit(1)
+            raise RuntimeError(f"无法加载市场信息: {err}")
 
         market = markets[self.symbol]
         self._price_precision = market["precision"]["price"]
@@ -406,8 +408,7 @@ class GridBot:
         """获取当前市场价格"""
         ticker, err = api_call(exchange, "fetch_ticker", self.symbol)
         if err:
-            logger.error("无法获取当前价格: %s", err)
-            sys.exit(1)
+            raise RuntimeError(f"无法获取当前价格: {err}")
         return ticker["last"]
 
     def _calc_capital_split(self, current_price):
@@ -460,8 +461,7 @@ class GridBot:
         # 一次性查询余额，后续挂卖单复用
         balance, err = api_call(exchange, "fetch_balance")
         if err:
-            logger.error("无法获取账户余额: %s", err)
-            sys.exit(1)
+            raise RuntimeError(f"无法获取账户余额: {err}")
 
         usdt_free = balance.get("USDT", {}).get("free", 0) if balance else 0
         btc_free = balance.get("BTC", {}).get("free", 0) if balance else 0
@@ -943,4 +943,24 @@ if __name__ == "__main__":
             sys.exit(0)
 
     bot = GridBot()
-    bot.start()
+
+    # ── 架构说明 ──
+    # 主线程：运行 HTTP 心跳服务器（Render 探活用），阻塞等待 bot 线程结束。
+    # daemon 线程：运行 GridBot（主循环 + 信号处理）。
+    # SIGTERM 时 signal handler 设置 should_stop，bot 线程感知后优雅退出，
+    # 主线程随之关闭 HTTP 服务器并结束进程。
+    # 这样避免了 daemon 线程被 sys.exit() 强杀的问题。
+
+    bot_thread = threading.Thread(target=bot.start, daemon=True)
+    bot_thread.start()
+
+    try:
+        bot_thread.join()  # 阻塞等待 bot 线程结束
+    except KeyboardInterrupt:
+        logger.info("收到键盘中断，正在停止…")
+        bot.stop()
+        bot_thread.join(timeout=30)
+
+    if _http_server:
+        _http_server.shutdown()  # 关闭心跳服务器
+    logger.info("HTTP 心跳服务器已停止，进程退出。")
