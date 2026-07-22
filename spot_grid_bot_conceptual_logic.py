@@ -290,6 +290,10 @@ class GridBot:
             self._save_state()
             return
 
+        # 每次启动先清掉 OKX 上所有未成交订单，确保没有上一轮残留
+        # 无论上次是正常退出还是被 SIGTERM 中断，都从干净状态开始
+        self._cancel_all_orders_on_exchange(exchange)
+
         # 从 OKX 拉取在线订单并和本地状态对齐
         # 解决 Render 等云环境磁盘临时、重启后状态丢失导致的重复挂单问题
         self._reconcile_with_exchange(exchange)
@@ -383,6 +387,30 @@ class GridBot:
         self.active_orders.clear()
         self._save_state()
         logger.info("所有订单已撤销。")
+
+    def _cancel_all_orders_on_exchange(self, exchange):
+        """启动时取消 OKX 上所有未成交订单（不区分来源，确保干净状态）"""
+        logger.info("启动时清理 OKX 上所有未成交订单…")
+        orders, err = api_call(exchange, "fetch_open_orders", self.symbol, limit=100)
+        if err:
+            logger.warning("拉取未成交订单失败: %s（跳过启动清理）", err)
+            return
+        if not orders:
+            logger.info("OKX 上无未成交订单，无需清理。")
+            return
+
+        logger.info("发现 %d 个未成交订单，正在撤销…", len(orders))
+        for order in orders:
+            _, err = api_call(exchange, "cancel_order", order["id"], self.symbol)
+            if err:
+                logger.warning("撤销订单 %s 失败: %s", order["id"], err)
+            else:
+                logger.info(
+                    "已撤销 %s 订单 @ %s",
+                    "buy" if order["side"] == "buy" else "sell",
+                    order["price"],
+                )
+        logger.info("启动清理完成。")
 
     # ── 初始化 ────────────────────────────────
 
