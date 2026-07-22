@@ -265,6 +265,9 @@ class GridBot:
         # 活跃订单: { grid_price: {"type": "buy"|"sell", "order_id": str, "amount": float, "created_at": float} }
         self.active_orders: dict = {}
 
+        # 退出时是否只撤销本轮新挂的订单（reconcile 恢复的不撤）
+        self._fresh_orders_only: bool = True
+
         # 余额缓存（减少 fetch_balance 调用）
         self._balance_cache = _BalanceCache()
 
@@ -326,8 +329,16 @@ class GridBot:
         logger.info("机器人已正常停止。")
 
     def _cancel_all_orders(self, exchange):
-        """退出时撤销所有未成交挂单"""
+        """退出时撤销所有未成交挂单（仅撤销本轮新挂的，reconcile 恢复的不撤）"""
         if not self.active_orders:
+            return
+
+        if not self._fresh_orders_only:
+            # 有从 OKX 恢复的旧订单，不清退，留给下次 reconcile 继续追踪
+            logger.info(
+                "检测到 %d 个从 OKX 恢复的订单，退出时不撤销（保留在交易所）。",
+                len(self.active_orders),
+            )
             return
 
         logger.info("正在撤销 %d 个活跃订单…", len(self.active_orders))
@@ -932,6 +943,9 @@ class GridBot:
                     exchange.price_to_precision(self.symbol, price),
                     exchange.amount_to_precision(self.symbol, amount),
                 )
+
+        if added > 0:
+            self._fresh_orders_only = False  # 有从 OKX 恢复的订单，退出时不要全撤
 
         logger.info(
             "订单对齐完成: 本地 %d, OKX 上 %d, 新增追踪 %d, 清理 %d。",
